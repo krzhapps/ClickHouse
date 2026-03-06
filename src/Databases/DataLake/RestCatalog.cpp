@@ -1281,18 +1281,28 @@ ICatalog::CredentialsRefreshCallback RestCatalog::getCredentialsConfigurationCal
         Poco::Dynamic::Var json = parser.parse(json_str);
         const Poco::JSON::Object::Ptr & object = json.extract<Poco::JSON::Object::Ptr>();
 
-        auto config_object = object->get("config").extract<Poco::JSON::Object::Ptr>();
-        std::string location;
+        if (!object->has("config"))
         {
-            if (object->has("metadata-location"))
-            {
-                location = object->get("metadata-location").extract<String>();
-                LOG_DEBUG(log, "Location for table {}: {}", table_name, location);
-            }
-            else
-            {
-                throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "Cannot read table {}, because no 'location' in response", table_name);
-            }
+            LOG_DEBUG(log, "No 'config' in response for table {} – catalog does not support credential vending", table_name);
+            return nullptr;
+        }
+
+        auto config_object = object->get("config").extract<Poco::JSON::Object::Ptr>();
+        if (!config_object)
+        {
+            LOG_DEBUG(log, "Empty 'config' in response for table {}", table_name);
+            return nullptr;
+        }
+
+        std::string location;
+        if (object->has("metadata-location"))
+        {
+            location = object->get("metadata-location").extract<String>();
+            LOG_DEBUG(log, "Location for table {}: {}", table_name, location);
+        }
+        else
+        {
+            throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "Cannot read table {}, because no 'location' in response", table_name);
         }
 
         auto [new_credentials, _] = getCredentialsAndEndpoint(config_object, location);
