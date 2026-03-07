@@ -1,0 +1,15 @@
+default precision
+1000
+explicit default
+1000
+custom precision
+1000
+1000
+accuracy comparison
+1
+variadic
+1000
+state functions
+500
+multiple args default
+1000
