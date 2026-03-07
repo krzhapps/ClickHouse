@@ -227,11 +227,16 @@ struct AggregateFunctionUniqThetaData
     constexpr static bool is_variadic = false;
 
     static String getName() { return "uniqTheta"; }
+
+    AggregateFunctionUniqThetaData() = default;
+    explicit AggregateFunctionUniqThetaData(uint8_t lg_k) : set(lg_k) {}
 };
 
 template <bool is_exact_, bool argument_is_tuple_>
 struct AggregateFunctionUniqThetaDataForVariadic : AggregateFunctionUniqThetaData
 {
+    using AggregateFunctionUniqThetaData::AggregateFunctionUniqThetaData;
+
     constexpr static bool is_able_to_parallelize_merge = false;
     constexpr static bool is_parallelize_merge_prepare_needed = false;
     constexpr static bool is_variadic = true;
@@ -624,5 +629,182 @@ public:
         assert_cast<ColumnUInt64 &>(to).getData().push_back(this->data(place).set.size());
     }
 };
+
+
+#if USE_DATASKETCHES
+
+/// Like AggregateFunctionUniq but supports a configurable `lg_k` parameter for Theta Sketch precision.
+template <typename T, typename Data>
+class AggregateFunctionUniqTheta final : public IAggregateFunctionDataHelper<Data, AggregateFunctionUniqTheta<T, Data>>
+{
+private:
+    static constexpr size_t num_args = 1;
+    uint8_t lg_k;
+
+public:
+    AggregateFunctionUniqTheta(const DataTypes & argument_types_, const Array & params_, uint8_t lg_k_)
+        : IAggregateFunctionDataHelper<Data, AggregateFunctionUniqTheta<T, Data>>(argument_types_, params_, std::make_shared<DataTypeUInt64>())
+        , lg_k(lg_k_)
+    {
+    }
+
+    String getName() const override { return Data::getName(); }
+
+    bool allocatesMemoryInArena() const override { return false; }
+
+    void create(AggregateDataPtr __restrict place) const override
+    {
+        new (place) Data(lg_k);
+    }
+
+    void ALWAYS_INLINE add(AggregateDataPtr __restrict place, const IColumn ** columns, size_t row_num, Arena *) const override
+    {
+        detail::Adder<T, Data>::add(this->data(place), columns, num_args, row_num);
+    }
+
+    void ALWAYS_INLINE addBatchSinglePlace(
+        size_t row_begin, size_t row_end, AggregateDataPtr __restrict place, const IColumn ** columns, Arena *, ssize_t if_argument_pos)
+        const override
+    {
+        const char8_t * flags = nullptr;
+        if (if_argument_pos >= 0)
+            flags = assert_cast<const ColumnUInt8 &>(*columns[if_argument_pos]).getData().data();
+
+        detail::Adder<T, Data>::add(this->data(place), columns, num_args, row_begin, row_end, flags, nullptr /* null_map */);
+    }
+
+    void addManyDefaults(
+        AggregateDataPtr __restrict place,
+        const IColumn ** columns,
+        size_t /*length*/,
+        Arena * /*arena*/) const override
+    {
+        detail::Adder<T, Data>::add(this->data(place), columns, num_args, 0);
+    }
+
+    void addBatchSinglePlaceNotNull(
+        size_t row_begin,
+        size_t row_end,
+        AggregateDataPtr __restrict place,
+        const IColumn ** columns,
+        const UInt8 * null_map,
+        Arena *,
+        ssize_t if_argument_pos) const override
+    {
+        const char8_t * flags = nullptr;
+        if (if_argument_pos >= 0)
+            flags = assert_cast<const ColumnUInt8 &>(*columns[if_argument_pos]).getData().data();
+
+        detail::Adder<T, Data>::add(this->data(place), columns, num_args, row_begin, row_end, flags, null_map);
+    }
+
+    void merge(AggregateDataPtr __restrict place, ConstAggregateDataPtr rhs, Arena *) const override
+    {
+        this->data(place).set.merge(this->data(rhs).set);
+    }
+
+    void serialize(ConstAggregateDataPtr __restrict place, WriteBuffer & buf, std::optional<size_t> /* version */) const override
+    {
+        this->data(place).set.write(buf);
+    }
+
+    void deserialize(AggregateDataPtr __restrict place, ReadBuffer & buf, std::optional<size_t> /* version */, Arena *) const override
+    {
+        this->data(place).set.read(buf);
+    }
+
+    void insertResultInto(AggregateDataPtr __restrict place, IColumn & to, Arena *) const override
+    {
+        assert_cast<ColumnUInt64 &>(to).getData().push_back(this->data(place).set.size());
+    }
+};
+
+
+/// Like AggregateFunctionUniqVariadic but supports a configurable `lg_k` parameter for Theta Sketch precision.
+template <typename Data>
+class AggregateFunctionUniqThetaVariadic final : public IAggregateFunctionDataHelper<Data, AggregateFunctionUniqThetaVariadic<Data>>
+{
+private:
+    using T = typename Data::Set::value_type;
+
+    static constexpr size_t argument_is_tuple = Data::argument_is_tuple;
+
+    size_t num_args = 0;
+    uint8_t lg_k;
+
+public:
+    AggregateFunctionUniqThetaVariadic(const DataTypes & arguments, const Array & params_, uint8_t lg_k_)
+        : IAggregateFunctionDataHelper<Data, AggregateFunctionUniqThetaVariadic<Data>>(arguments, params_, std::make_shared<DataTypeUInt64>())
+        , lg_k(lg_k_)
+    {
+        if (argument_is_tuple)
+            num_args = typeid_cast<const DataTypeTuple &>(*arguments[0]).getElements().size();
+        else
+            num_args = arguments.size();
+    }
+
+    String getName() const override { return Data::getName(); }
+
+    bool allocatesMemoryInArena() const override { return false; }
+
+    void create(AggregateDataPtr __restrict place) const override
+    {
+        new (place) Data(lg_k);
+    }
+
+    void add(AggregateDataPtr __restrict place, const IColumn ** columns, size_t row_num, Arena *) const override
+    {
+        detail::Adder<T, Data>::add(this->data(place), columns, num_args, row_num);
+    }
+
+    ALWAYS_INLINE void addBatchSinglePlace(
+        size_t row_begin, size_t row_end, AggregateDataPtr __restrict place, const IColumn ** columns, Arena *, ssize_t if_argument_pos)
+        const override
+    {
+        const char8_t * flags = nullptr;
+        if (if_argument_pos >= 0)
+            flags = assert_cast<const ColumnUInt8 &>(*columns[if_argument_pos]).getData().data();
+
+        detail::Adder<T, Data>::add(this->data(place), columns, num_args, row_begin, row_end, flags, nullptr /* null_map */);
+    }
+
+    void addBatchSinglePlaceNotNull(
+        size_t row_begin,
+        size_t row_end,
+        AggregateDataPtr __restrict place,
+        const IColumn ** columns,
+        const UInt8 * null_map,
+        Arena *,
+        ssize_t if_argument_pos) const override
+    {
+        const char8_t * flags = nullptr;
+        if (if_argument_pos >= 0)
+            flags = assert_cast<const ColumnUInt8 &>(*columns[if_argument_pos]).getData().data();
+
+        detail::Adder<T, Data>::add(this->data(place), columns, num_args, row_begin, row_end, flags, null_map);
+    }
+
+    void merge(AggregateDataPtr __restrict place, ConstAggregateDataPtr rhs, Arena *) const override
+    {
+        this->data(place).set.merge(this->data(rhs).set);
+    }
+
+    void serialize(ConstAggregateDataPtr __restrict place, WriteBuffer & buf, std::optional<size_t> /* version */) const override
+    {
+        this->data(place).set.write(buf);
+    }
+
+    void deserialize(AggregateDataPtr __restrict place, ReadBuffer & buf, std::optional<size_t> /* version */, Arena *) const override
+    {
+        this->data(place).set.read(buf);
+    }
+
+    void insertResultInto(AggregateDataPtr __restrict place, IColumn & to, Arena *) const override
+    {
+        assert_cast<ColumnUInt64 &>(to).getData().push_back(this->data(place).set.size());
+    }
+};
+
+#endif
 
 }

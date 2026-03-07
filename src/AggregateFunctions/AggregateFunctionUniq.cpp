@@ -9,6 +9,8 @@
 #include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/DataTypeIPv4andIPv6.h>
 
+#include <Common/FieldVisitorConvertToNumber.h>
+
 #include <Core/Settings.h>
 
 namespace DB
@@ -22,6 +24,7 @@ namespace Setting
 namespace ErrorCodes
 {
     extern const int NUMBER_OF_ARGUMENTS_DOESNT_MATCH;
+    extern const int ARGUMENT_OUT_OF_BOUND;
 }
 
 
@@ -145,6 +148,73 @@ createAggregateFunctionUniq(const std::string & name, const DataTypes & argument
         return std::make_shared<AggregateFunctionUniqVariadic<DataForVariadic<true, false, is_able_to_parallelize_merge>>>(argument_types);
     return std::make_shared<AggregateFunctionUniqVariadic<DataForVariadic<false, false, is_able_to_parallelize_merge>>>(argument_types);
 }
+
+
+#if USE_DATASKETCHES
+
+AggregateFunctionPtr createAggregateFunctionUniqTheta(
+    const std::string & name, const DataTypes & argument_types, const Array & params, const Settings *)
+{
+    uint8_t lg_k = 12;
+    if (params.size() == 1)
+    {
+        UInt64 lg_k_param = applyVisitor(FieldVisitorConvertToNumber<UInt64>(), params[0]);
+        if (lg_k_param < 5 || lg_k_param > 26)
+            throw Exception(ErrorCodes::ARGUMENT_OUT_OF_BOUND,
+                "Parameter for aggregate function {} must be in range [5, 26], got {}", name, lg_k_param);
+        lg_k = static_cast<uint8_t>(lg_k_param);
+    }
+    else if (params.size() > 1)
+    {
+        throw Exception(ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
+            "Aggregate function {} requires zero or one parameter, got {}", name, params.size());
+    }
+
+    if (argument_types.empty())
+        throw Exception(ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
+            "Incorrect number of arguments for aggregate function {}", name);
+
+    bool use_exact_hash_function = !isAllArgumentsContiguousInMemory(argument_types);
+
+    if (argument_types.size() == 1)
+    {
+        const IDataType & argument_type = *argument_types[0];
+
+        AggregateFunctionPtr res(createWithNumericType<AggregateFunctionUniqTheta, AggregateFunctionUniqThetaData>(
+            *argument_types[0], argument_types, params, lg_k));
+
+        WhichDataType which(argument_type);
+        if (res)
+            return res;
+        if (which.isDate())
+            return std::make_shared<AggregateFunctionUniqTheta<DataTypeDate::FieldType, AggregateFunctionUniqThetaData>>(argument_types, params, lg_k);
+        if (which.isDate32())
+            return std::make_shared<AggregateFunctionUniqTheta<DataTypeDate32::FieldType, AggregateFunctionUniqThetaData>>(argument_types, params, lg_k);
+        if (which.isDateTime())
+            return std::make_shared<AggregateFunctionUniqTheta<DataTypeDateTime::FieldType, AggregateFunctionUniqThetaData>>(argument_types, params, lg_k);
+        if (which.isStringOrFixedString())
+            return std::make_shared<AggregateFunctionUniqTheta<String, AggregateFunctionUniqThetaData>>(argument_types, params, lg_k);
+        if (which.isUUID())
+            return std::make_shared<AggregateFunctionUniqTheta<DataTypeUUID::FieldType, AggregateFunctionUniqThetaData>>(argument_types, params, lg_k);
+        if (which.isIPv4())
+            return std::make_shared<AggregateFunctionUniqTheta<DataTypeIPv4::FieldType, AggregateFunctionUniqThetaData>>(argument_types, params, lg_k);
+        if (which.isIPv6())
+            return std::make_shared<AggregateFunctionUniqTheta<DataTypeIPv6::FieldType, AggregateFunctionUniqThetaData>>(argument_types, params, lg_k);
+        if (which.isTuple())
+        {
+            if (use_exact_hash_function)
+                return std::make_shared<AggregateFunctionUniqThetaVariadic<AggregateFunctionUniqThetaDataForVariadic<true, true>>>(argument_types, params, lg_k);
+            return std::make_shared<AggregateFunctionUniqThetaVariadic<AggregateFunctionUniqThetaDataForVariadic<false, true>>>(argument_types, params, lg_k);
+        }
+    }
+
+    /// "Variadic" method also works as a fallback generic case for single argument.
+    if (use_exact_hash_function)
+        return std::make_shared<AggregateFunctionUniqThetaVariadic<AggregateFunctionUniqThetaDataForVariadic<true, false>>>(argument_types, params, lg_k);
+    return std::make_shared<AggregateFunctionUniqThetaVariadic<AggregateFunctionUniqThetaDataForVariadic<false, false>>>(argument_types, params, lg_k);
+}
+
+#endif
 
 }
 
@@ -364,21 +434,28 @@ FROM example_data;
     FunctionDocumentation::Description description_uniqTheta = R"(
 Calculates the approximate number of different argument values, using the [Theta Sketch Framework](https://datasketches.apache.org/docs/Theta/ThetaSketches.html#theta-sketch-framework).
 
+An optional `lg_k` parameter controls precision (the base-2 logarithm of the number of nominal entries in the sketch). Range: [5, 26], default: 12.
+Higher values use more memory but give more accurate estimates. See the [relative error table](https://datasketches.apache.org/docs/Theta/ThetaErrorTable.html) for detail.
+
 <details>
 <summary>Implementation details</summary>
 
 This function calculates a hash for all parameters in the aggregate, then uses it in calculations.
 It uses the [KMV](https://datasketches.apache.org/docs/Theta/InverseEstimate.html) algorithm to approximate the number of different argument values.
 
-4096(2^12) 64-bit sketch are used.
+By default, 4096 (2^12) 64-bit sketch entries are used.
 The size of the state is about 41 KB.
 
-The relative error is 3.125% (95% confidence), see the [relative error table](https://datasketches.apache.org/docs/Theta/ThetaErrorTable.html) for detail.
+The relative error is 3.125% (95% confidence) with the default `lg_k=12`.
 </details>
     )";
     FunctionDocumentation::Syntax syntax_uniqTheta = R"(
+uniqTheta(lg_k)(x[, ...])
 uniqTheta(x[, ...])
     )";
+    FunctionDocumentation::Parameters parameters_uniqTheta = {
+        {"lg_k", "Optional. The base-2 logarithm of the number of nominal entries in the Theta Sketch. Default: 12. Range: [5, 26].", {"UInt8"}}
+    };
     FunctionDocumentation::Arguments arguments_uniqTheta = {
         {"x", "The function takes a variable number of parameters.", {"Tuple(T)", "Array(T)", "Date", "DateTime", "String", "(U)Int*", "Float*", "Decimal"}}
     };
@@ -405,14 +482,25 @@ FROM example_theta;
 │                       3 │
 └─────────────────────────┘
         )"
+    },
+    {
+        "With custom precision",
+        R"(
+SELECT uniqTheta(16)(number) FROM numbers(1e6);
+        )",
+        R"(
+┌─uniqTheta(16)(number)─┐
+│               1000000 │
+└───────────────────────┘
+        )"
     }
     };
     FunctionDocumentation::IntroducedIn introduced_in_uniqTheta = {21, 6};
     FunctionDocumentation::Category category_uniqTheta = FunctionDocumentation::Category::AggregateFunction;
-    FunctionDocumentation documentation_uniqTheta = {description_uniqTheta, syntax_uniqTheta, arguments_uniqTheta, {}, returned_value_uniqTheta, examples_uniqTheta, introduced_in_uniqTheta, category_uniqTheta};
+    FunctionDocumentation documentation_uniqTheta = {description_uniqTheta, syntax_uniqTheta, arguments_uniqTheta, parameters_uniqTheta, returned_value_uniqTheta, examples_uniqTheta, introduced_in_uniqTheta, category_uniqTheta};
 
     factory.registerFunction("uniqTheta",
-        {createAggregateFunctionUniq<AggregateFunctionUniqThetaData, AggregateFunctionUniqThetaDataForVariadic>, documentation_uniqTheta, properties});
+        {createAggregateFunctionUniqTheta, documentation_uniqTheta, properties});
 #endif
 
 }
