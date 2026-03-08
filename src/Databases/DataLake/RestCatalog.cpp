@@ -22,6 +22,7 @@
 #include <Common/checkStackSize.h>
 
 #include <IO/ConnectionTimeouts.h>
+#include <IO/GCPOAuth.h>
 #include <IO/HTTPCommon.h>
 #include <IO/ReadBuffer.h>
 #include <IO/ReadBufferFromFile.h>
@@ -412,103 +413,18 @@ DB::HTTPHeaderEntries BigLakeCatalog::getAuthHeaders(bool update_token) const
 
 AccessToken BigLakeCatalog::retrieveGoogleCloudAccessTokenFromRefreshToken() const
 {
-    static constexpr auto GOOGLE_OAUTH2_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
-
     if (google_adc_client_id.empty() || google_adc_client_secret.empty() || google_adc_refresh_token.empty())
-    {
         throw DB::Exception(
             DB::ErrorCodes::BAD_ARGUMENTS,
             "Invalid ADC credentials: client_id, client_secret, and refresh_token are required");
-    }
-
-    Poco::URI url(GOOGLE_OAUTH2_TOKEN_ENDPOINT);
-
-    String encoded_refresh_token;
-    String encoded_client_id;
-    String encoded_client_secret;
-    Poco::URI::encode(google_adc_refresh_token, google_adc_refresh_token, encoded_refresh_token);
-    Poco::URI::encode(google_adc_client_id, google_adc_client_id, encoded_client_id);
-    Poco::URI::encode(google_adc_client_secret, google_adc_client_secret, encoded_client_secret);
-    String body = fmt::format(
-        "grant_type=refresh_token&client_id={}&client_secret={}&refresh_token={}",
-        encoded_client_id, encoded_client_secret, encoded_refresh_token
-    );
 
     const auto & context = getContext();
     auto timeouts = DB::ConnectionTimeouts::getHTTPTimeouts(context->getSettingsRef(), context->getServerSettings());
-    DB::HTTPSessionPtr session;
-
-    /// For some reason session can be not initialized after first time, so we need to do retries
-    for (size_t i = 0; i < 5; ++i)
-    {
-        try
-        {
-            session = makeHTTPSession(DB::HTTPConnectionGroupType::HTTP, url, timeouts, {});
-            break;
-        }
-        catch (...)
-        {
-            DB::tryLogCurrentException(log);
-        }
-    }
-    if (!session)
-        throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "Session for big lake catalog is not initialized");
-
-    Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_POST, url.getPathAndQuery(),
-                                    Poco::Net::HTTPMessage::HTTP_1_1);
-    request.setContentType("application/x-www-form-urlencoded");
-    request.setContentLength(body.size());
-    request.set("Accept", "application/json");
-
-    LOG_DEBUG(log, "Token endpoint host={} path={}", url.getHost(), url.getPathAndQuery());
-
-    std::ostream & os = session->sendRequest(request);
-    os << body;
-
-    Poco::Net::HTTPResponse response;
-    std::istream & rs = session->receiveResponse(response);
-
-    String token_json_raw;
-    Poco::StreamCopier::copyToString(rs, token_json_raw);
-
-    if (response.getStatus() != Poco::Net::HTTPResponse::HTTP_OK)
-    {
-        throw DB::Exception(
-            DB::ErrorCodes::BAD_ARGUMENTS,
-            "Failed to request Google Cloud access token using refresh token: {} (status: {})",
-            response.getReason(),
-            static_cast<int>(response.getStatus()));
-    }
-
-    Poco::JSON::Parser parser;
-    auto object = parser.parse(token_json_raw).extract<Poco::JSON::Object::Ptr>();
-
-    if (!object->has("access_token") || !object->has("token_type"))
-    {
-        throw DB::Exception(
-            DB::ErrorCodes::BAD_ARGUMENTS,
-            "Unexpected structure of Google Cloud token response. Response should have fields: 'access_token', 'token_type'");
-    }
-
-    auto token_type = object->getValue<String>("token_type");
-    if (token_type != "Bearer")
-    {
-        throw DB::Exception(
-            DB::ErrorCodes::BAD_ARGUMENTS,
-            "Unexpected token type in Google Cloud response. Expected Bearer token, got {}",
-            token_type);
-    }
+    auto result = fetchGCPOAuthToken(google_adc_client_id, google_adc_client_secret, google_adc_refresh_token, timeouts);
 
     AccessToken token;
-    token.token = object->getValue<String>("access_token");
-
-    /// Cache token expiration if provided (typically 3600 seconds for refresh token flow)
-    if (object->has("expires_in"))
-    {
-        Int64 expires_in = object->getValue<Int64>("expires_in");
-        token.expires_at = std::chrono::system_clock::now() + std::chrono::seconds(expires_in - 300); /// 5 minutes buffer
-    }
-
+    token.token = std::move(result.access_token);
+    token.expires_at = std::chrono::system_clock::now() + std::chrono::seconds(result.expires_in - 300);
     return token;
 }
 

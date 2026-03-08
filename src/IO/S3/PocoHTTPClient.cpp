@@ -17,6 +17,7 @@
 #include <Common/Throttler.h>
 #include <Common/re2.h>
 #include <IO/Expect404ResponseScope.h>
+#include <IO/GCPOAuth.h>
 #include <IO/HTTPCommon.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/Operators.h>
@@ -873,59 +874,12 @@ PocoHTTPClientGCPOAuth::BearerToken PocoHTTPClientGCPOAuth::requestBearerToken()
 
 PocoHTTPClientGCPOAuth::BearerToken PocoHTTPClientGCPOAuth::requestBearerTokenFromADC() const
 {
-    static constexpr auto GOOGLE_OAUTH2_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
-
-    Poco::URI url(GOOGLE_OAUTH2_TOKEN_ENDPOINT);
-
-    String body = fmt::format(
-        "grant_type=refresh_token&client_id={}&client_secret={}&refresh_token={}",
-        google_adc_client_id, google_adc_client_secret, google_adc_refresh_token
-    );
-
-    auto log = getLogger("PocoHTTPClientGCPOAuth");
-    LOG_DEBUG(log, "Requesting bearer token from Google OAuth2 using ADC refresh token");
-
     auto group = for_disk_s3 ? HTTPConnectionGroupType::DISK : HTTPConnectionGroupType::STORAGE;
-    auto session = makeHTTPSession(group, url, timeouts);
-
-    Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_POST, url.getPathAndQuery(),
-                                    Poco::Net::HTTPMessage::HTTP_1_1);
-    request.setContentType("application/x-www-form-urlencoded");
-    request.setContentLength(body.size());
-    request.set("Accept", "application/json");
-
-    std::ostream & os = session->sendRequest(request);
-    os << body;
-
-    Poco::Net::HTTPResponse response;
-    std::istream & rs = session->receiveResponse(response);
-
-    String token_json_raw;
-    Poco::StreamCopier::copyToString(rs, token_json_raw);
-
-    if (response.getStatus() != Poco::Net::HTTPResponse::HTTP_OK)
-        throw Exception(ErrorCodes::AUTHENTICATION_FAILED,
-            "Failed to request Google Cloud access token using ADC refresh token: {} (status: {})",
-            response.getReason(), static_cast<int>(response.getStatus()));
-
-    Poco::JSON::Parser parser;
-    auto object = parser.parse(token_json_raw).extract<Poco::JSON::Object::Ptr>();
-
-    if (!object->has("access_token") || !object->has("token_type"))
-        throw Exception(ErrorCodes::AUTHENTICATION_FAILED,
-            "Unexpected structure of Google Cloud token response: missing 'access_token' or 'token_type'");
-
-    auto token_type = object->getValue<String>("token_type");
-    if (token_type != "Bearer")
-        throw Exception(ErrorCodes::AUTHENTICATION_FAILED,
-            "Unexpected token type in Google Cloud response. Expected Bearer, got {}", token_type);
-
-    auto expires_in = object->has("expires_in") ? object->getValue<Int64>("expires_in") : Int64(3600);
-
+    auto result = fetchGCPOAuthToken(google_adc_client_id, google_adc_client_secret, google_adc_refresh_token, timeouts, group);
     return
     {
-        .token = object->getValue<String>("access_token"),
-        .is_valid_to = std::chrono::system_clock::now() + std::chrono::seconds(expires_in - 300)
+        .token = std::move(result.access_token),
+        .is_valid_to = std::chrono::system_clock::now() + std::chrono::seconds(result.expires_in - 300)
     };
 }
 
